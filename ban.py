@@ -13,6 +13,9 @@ from openai import AsyncOpenAI
 
 # Load environment variables
 load_dotenv()
+
+from llm_utils import llm_busy_poller, wait_for_llm_available, llm_stream_with_abort, llm_request_with_retry, LLM_BUSY_PATH
+
 import ipaddress
 import logging
 from collections import defaultdict, deque
@@ -311,7 +314,7 @@ class LogMonitor:
                 return [line for line in new_content.strip().split('\n') if line], current_size
 
         except FileNotFoundError:
-            logging.warning(f"Log file not found: {filepath}. It might have been rotated.")
+            # logging.warning(f"Log file not found: {filepath}. It might have been rotated.")
             return [], 0
         except Exception as e:
             logging.error(f"Error reading {filepath}: {e}")
@@ -355,7 +358,7 @@ class LogMonitor:
         return "\n".join(prompt_parts)
 
     async def _query_llm(self, log_content: str) -> list | None:
-        """Sends log content to the LLM and gets a structured JSON response."""
+        """Sends log content to the LLM and gets a structured JSON response with busy polling support."""
         if not API_KEY or "<" in API_KEY:
             logging.error("OpenRouter API key is not set. Please set the OPENROUTER_API_KEY environment variable.")
             return None
@@ -374,7 +377,6 @@ class LogMonitor:
                 with self._get_db_conn() as conn:
                     cursor = conn.cursor()
                     placeholders = ','.join('?' for _ in unique_ips)
-                    # Omit 'logs' field as requested
                     cursor.execute(
                         f"SELECT ip, reason_tldr, confidence, timestamp, sections, ban_hours, verdict FROM blacklist WHERE ip IN ({placeholders}) AND ban_hours = 0",
                         list(unique_ips)
@@ -396,27 +398,39 @@ class LogMonitor:
             "  \"reason_tldr\": string, \n"
             "  \"confidence\": 0-1\n"
             "}, ...]\n\n"
-            "If no suspicious IPs, return empty array [], and no need extra reasoning."
+            "If no suspicious IPs, return empty array [], and DO NOT write any reasoning. Otherwise JSON parser will fail."
         )
 
         messages = [{"role": "system", "content": system_prompt}]
         if previous_records:
-            messages.append({"role": "developer", "content": json.dumps(previous_records)})
+            messages.append({"role": "user", "content": json.dumps(previous_records)})
         messages.append({"role": "user", "content": log_content})
 
         print('=========================')
         print(messages)
         print('=========================')
 
-        try:
-            logging.info("Querying LLM with new log batch of %d characters.", len(log_content))
-            completion = await client.chat.completions.create(
+        logging.info("Querying LLM with new log batch of %d characters.", len(log_content))
+
+        async def create_stream():
+            return await client.chat.completions.create(
                 model=LLM_MODEL,
                 messages=messages,
-                temperature=0.1
+                # response_format={"type": "json_object"},
+                temperature=0.1,
+                extra_body={
+                    "chat_template_kwargs": {"enable_thinking": False},
+                    "priority": 10
+                },
+                stream=True
             )
-            response_content = completion.choices[0].message.content
-            response_content = response_content.strip().strip('```').strip('json').strip()
+
+        chunks = await llm_request_with_retry(create_stream, "Ban LLM query", LLM_BUSY_PATH)
+        if not chunks:
+            return None
+
+        response_content = ''.join(chunks).strip().strip('```').strip('json').strip()
+        try:
             data = json.loads(response_content)
             if isinstance(data, list):
                 before_filter = len(data)
@@ -428,13 +442,6 @@ class LogMonitor:
                 return []
         except json.JSONDecodeError as e:
             logging.error(f"Failed to decode JSON from LLM: {e}\nResponse: {response_content}")
-            return None
-        except Exception as e:
-            if "429" in str(e):
-                logging.warning(f"LLM rate limit (429) hit. Sleeping for 60 seconds.")
-                await asyncio.sleep(60)
-            else:
-                logging.error(f"An unexpected error occurred while querying LLM: {e}")
             return None
 
     def _update_database(self, items_to_blacklist: list, logs_by_ip: dict) -> bool:
@@ -593,6 +600,9 @@ class LogMonitor:
         current_time = int(time.time())
         self.active_blacklist.clear()
         for ip, reason, ts, ban_hours in all_potential_bans:
+            # last gate for every writer (review.py amendments too): never our own or private IPs
+            if self._is_private_ip(ip):
+                continue
             if ban_hours is None or ban_hours < 0:
                 active_bans.append((ip, reason, ts, ban_hours))
                 self.active_blacklist.add(ip)
@@ -618,7 +628,7 @@ class LogMonitor:
     @staticmethod
     def _reload_nginx():
         """Executes 'sudo nginx -s reload'."""
-        command = ["sudo", "nginx", "-s", "reload"]
+        command = ["sudo", "/usr/local/bin/nginx", "-s", "reload"]
         logging.info(f"Running command: {' '.join(command)}")
         try:
             result = subprocess.run(command, check=True, capture_output=True, text=True)
@@ -711,16 +721,33 @@ class LogMonitor:
         if ".error" in os.path.basename(filepath):
             return False
 
-        current_cursor = self.pending_cursor_updates.get(filepath, file_conf["cursor"])
-        new_lines, new_cursor = self._read_new_log_lines(filepath, current_cursor)
-
-        if new_cursor == current_cursor:
+        current_cursor, known_inode = self.pending_cursor_updates.get(filepath, (file_conf["cursor"], file_conf.get("inode")))
+        try:
+            inode = os.stat(filepath).st_ino
+        except OSError:
             return False
 
-        self.pending_cursor_updates[filepath] = new_cursor
+        cursor, new_lines = current_cursor, []
+        if known_inode is not None and inode != known_inode:
+            # logrotate renamed the file to .1 (delaycompress keeps it plain):
+            # finish what we had not read there, then read the new file from 0
+            old = filepath + '.1'
+            try:
+                if os.stat(old).st_ino == known_inode:
+                    new_lines, _ = self._read_new_log_lines(old, current_cursor)
+            except OSError:
+                pass
+            logging.info(f"Log file {filepath} was rotated: {len(new_lines)} unread lines from {old}, new file from 0.")
+            cursor = 0
+        lines, new_cursor = self._read_new_log_lines(filepath, cursor)
+        new_lines += lines
 
-        if new_cursor < current_cursor:
-            logging.info(f"Log file {filepath} was truncated. Resetting cursor.")
+        if (new_cursor, inode) == (current_cursor, known_inode):
+            return False
+
+        self.pending_cursor_updates[filepath] = (new_cursor, inode)
+
+        if not new_lines:  # truncated (cursor reset to 0) or only the inode was new
             return False
 
         # new_cursor > current_cursor, so we have new lines
@@ -837,9 +864,10 @@ class LogMonitor:
                     
                     # Update cursors and config periodically
                     if self.pending_cursor_updates:
-                        for path, new_pos in self.pending_cursor_updates.items():
+                        for path, (new_pos, inode) in self.pending_cursor_updates.items():
                             if path in self.config["files"]:
                                 self.config["files"][path]["cursor"] = new_pos
+                                self.config["files"][path]["inode"] = inode
                         with open(self.CONFIG_FILE, 'w') as f:
                             json.dump(self.config, f, indent=4)
                         self.pending_cursor_updates.clear()

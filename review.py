@@ -14,6 +14,8 @@ from openai import AsyncOpenAI
 # Load environment variables
 load_dotenv()
 
+from llm_utils import llm_busy_poller, wait_for_llm_available, llm_stream_with_abort, llm_request_with_retry, LLM_BUSY_PATH
+
 # --- Configuration ---
 # These are now primarily managed by start.py and passed to BanReviewer
 # Default values are kept for standalone testing if needed.
@@ -218,8 +220,10 @@ class BanReviewer:
 
         return "\n".join(contexts)
 
+    # ponytail: shared LLM utilities imported from llm_utils
+
     async def _ask_llm_for_review(self, review_data: dict) -> dict | None:
-        """Sends all collected data to an LLM for a final verdict."""
+        """Sends all collected data to an LLM for a final verdict with retry-on-abort."""
         system_prompt = """
 You are a senior cybersecurity analyst. Your task is to review an automated ban recommendation and act as a final gatekeeper to prevent false positives and determine an appropriate ban duration. Your decisions should be consistent.
 
@@ -255,42 +259,40 @@ Based on your expert review, provide a decision in a strict JSON format. Your en
   - `1-720`: Temporary ban for N hours. For suspicious but not definitively malicious activity.
 """
         user_content_json = json.dumps(review_data, indent=2)
-
         preview = review_data.copy()
-        if 'triggering_logs' in preview and preview['triggering_logs']:
-            preview['triggering_logs'] = f"<{len(preview['triggering_logs'].splitlines())} lines of logs provided>"
-        if 'historical_logs' in preview and preview['historical_logs']:
-            preview['historical_logs'] = f"<{len(preview['historical_logs'].splitlines())} lines of logs provided>"
+        if 'triggering_logs' in preview:
+            preview['triggering_logs'] = f"<{len(preview['triggering_logs'].splitlines())} lines>"
+        if 'historical_logs' in preview:
+            preview['historical_logs'] = f"<{len(preview['historical_logs'].splitlines())} lines>"
         if 'recent_verdicts' in preview:
-            preview['recent_verdicts'] = f"<{len(preview.get('recent_verdicts', []))} recent verdicts provided>"
+            preview['recent_verdicts'] = f"<{len(preview.get('recent_verdicts', []))} verdicts>"
 
         print("\n" + "="*20 + " [ Sending for Review ] " + "="*20)
         print(json.dumps(preview, indent=2))
         print("="*64 + "\n")
 
-        try:
-            logging.info(f"Requesting review for IP: {review_data.get('ip_to_review')}")
-            completion = await self.client.chat.completions.create(
+        async def create_stream():
+            return await self.client.chat.completions.create(
                 model=LLM_REVIEW_MODEL,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_content_json}
-                ],
+                messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": user_content_json}],
                 response_format={"type": "json_object"},
-                temperature=0.6
+                temperature=0.6,
+                extra_body={"priority": 15},
+                stream=True
             )
-            response_content = completion.choices[0].message.content.strip().strip('```').strip('json').strip()
-            data = json.loads(response_content)
 
-            if isinstance(data, dict) and "ban_hours" in data and "verdict" in data:
-                return data
-            logging.warning(f"LLM review response was malformed. Response: {response_content}")
+        chunks = await llm_request_with_retry(create_stream, f"Review {review_data.get('ip_to_review')}", LLM_BUSY_PATH)
+        if not chunks:
             return None
 
+        response_content = ''.join(chunks).strip().strip('```').strip('json').strip()
+        try:
+            data = json.loads(response_content)
+            if isinstance(data, dict) and "ban_hours" in data and "verdict" in data:
+                return data
+            logging.warning(f"LLM review response malformed: {response_content}")
         except json.JSONDecodeError as e:
-            logging.error(f"Failed to decode JSON from LLM review response: {e}\nResponse text: {response_content}")
-        except Exception as e:
-            logging.error(f"An unexpected error occurred during LLM review query: {e}")
+            logging.error(f"Failed to decode JSON from LLM review: {e}")
         return None
 
     def _update_db_with_verdict(self, ip: str, ban_hours: int, verdict: str):
@@ -376,7 +378,7 @@ Based on your expert review, provide a decision in a strict JSON format. Your en
         """Fetches recent summaries from the database (last 7 days, max 10)."""
         try:
             cursor = self.db_conn.cursor()
-            seven_days_ago_ts = int(time.time()) - (7 * 24 * 60 * 60)
+            seven_days_ago_ts = int(time.time()) # - (7 * 24 * 60 * 60)
             cursor.execute("""
                 SELECT timestamp, summary_text
                 FROM summaries
@@ -417,47 +419,46 @@ Based on your expert review, provide a decision in a strict JSON format. Your en
             self.db_conn.rollback()
 
     async def _ask_llm_for_summary(self, incidents: list, previous_summaries: list, timeframe: str) -> str | None:
-        """Generates a narrative summary of notable incidents using the LLM in Traditional Chinese."""
+        """Generates a narrative summary with real-time abort support."""
         system_prompt = """
-您是一位資深網路安全分析師AI。您的任務是為團隊撰寫一份關於重大安全事件的敘述性摘要。
+您是一位資深網路安全分析師 AI。您的任務是為團隊撰寫一份關於重大安全事件的敘述性摘要。
 
 您將收到過去幾小時的入侵偵測事件列表，以及最近幾天的摘要供您參考。您的摘要應具備以下特點：
 - **您的整個回應必須僅為純文字，並以繁體中文書寫。**
-- 請勿使用任何Markdown或特殊格式，如 *、_ 或 `。
+- 請勿使用任何 Markdown 或特殊格式，如 *、_ 或 `。
 - 使用簡單的段落和列表（例如，使用連字號 - 作為列表項）。
-- 突出 `incidents` 中最有趣或最嚴重的安全事件，或疑似人類行為(非全自動)的惡意事件。
-- 盡量過濾無關痛癢的攻擊，例如針對PHP站點或WordPress漏洞惡意掃描十分頻密，而團隊沒什麼後端是PHP。不是很特別的話，請輕輕帶過。
+- 突出 `incidents` 中最有趣或最嚴重的安全事件，或疑似人類行為 (非全自动) 的惡意事件。
+- 盡量過濾無關痛癢的攻擊，例如針對 PHP 站點或 WordPress 漏洞惡意掃描十分頻密，而團隊沒什麼後端是 PHP。不是很特別的話，請輕輕帶過。
 - 把重點放在針對性的攻擊而非惡意掃描器。
-- 對於針對性的攻擊，描述任何可觀察到的攻擊模式（例如，來自單一ASN的協同掃描，多個IP針對同一漏洞的攻擊)
+- 對於針對性的攻擊，描述任何可觀察到的攻擊模式（例如，來自單一 ASN 的協同掃描，多個 IP 針對同一漏洞的攻擊)
 - 若有事件是裁決為臨時封鎖或誤報，描述行為和修正原因。
 - 參考 `previous_summaries` 以識別新趨勢或持續存在的威脅。
-- 最後以一段簡短的聲明總結基於这些事件的整體安全狀況，並建議任何可新增的nginx設定。
+- 最後以一段簡短的聲明總結基於这些事件的整體安全狀況，並建議任何可新增的 nginx 設定。
 
 基本的統計數據（總審查次數、封鎖次數等）已經格式化，不是您的責任。請專注於對所提供事件的質化分析。
 """
         previous_summaries_text = "\n\n".join(previous_summaries) if previous_summaries else "沒有可用的先前摘要。"
-        user_content = f"""
-這是供您摘要的事件列表 ({timeframe})：
+        user_content = f"""這是供您摘要的事件列表 ({timeframe})：
 {json.dumps(incidents, indent=2, ensure_ascii=False)}
 
 這是過去幾天的摘要供您參考：
 {previous_summaries_text}
 """
         logging.info("Requesting narrative summary for notable incidents from LLM.")
-        try:
-            completion = await self.client.chat.completions.create(
+
+        async def create_stream():
+            return await self.client.chat.completions.create(
                 model=LLM_REVIEW_MODEL,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_content}
-                ],
-                temperature=0.6
+                messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": user_content}],
+                temperature=0.6,
+                extra_body={"priority": 18},
+                stream=True
             )
-            summary_text = completion.choices[0].message.content.strip()
-            return summary_text
-        except Exception as e:
-            logging.error(f"An unexpected error occurred during LLM summary generation: {e}")
-            return None
+
+        chunks = await llm_request_with_retry(create_stream, "Summary", LLM_BUSY_PATH)
+        return ''.join(chunks) if chunks else None
+
+
 
     def set_telegram_callback(self, callback):
         """Sets a callback function for sending Telegram messages."""
@@ -487,7 +488,7 @@ Based on your expert review, provide a decision in a strict JSON format. Your en
             return None
 
     async def _ask_llm_for_telegram_reply(self, original_message: str, user_reply: str, incidents_json: str | None) -> str | None:
-        """Asks the LLM to formulate a response to a user's reply on Telegram."""
+        """Asks the LLM to formulate a response with real-time abort support."""
         system_prompt = """
 You are a helpful cybersecurity analyst assistant AI. A user has replied to one of your monitoring summaries on Telegram. Your task is to provide a concise and helpful answer based on the context of the original summary, the user's query, and the raw incident data.
 
@@ -527,20 +528,17 @@ USER'S REPLY:
 Based on the above, please provide a helpful response to the user.
 """
         logging.info(f"Requesting LLM response for Telegram reply.")
-        try:
-            completion = await self.client.chat.completions.create(
+
+        async def create_stream():
+            return await self.client.chat.completions.create(
                 model=LLM_REVIEW_MODEL,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_content}
-                ],
-                temperature=0.5
+                messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": user_content}],
+                temperature=0.5,
+                stream=True
             )
-            response_text = completion.choices[0].message.content.strip()
-            return response_text
-        except Exception as e:
-            logging.error(f"An unexpected error occurred during LLM reply generation: {e}")
-            return "抱歉，我在處理您的請求時遇到錯誤。"
+
+        chunks = await llm_request_with_retry(create_stream, "Telegram reply", LLM_BUSY_PATH)
+        return ''.join(chunks) if chunks else "抱歉，我在處理您的請求時遇到錯誤。"
 
     async def _run_summary_task(self):
         """Orchestrates the creation and sending of the daily summary."""
