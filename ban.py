@@ -389,31 +389,22 @@ class LogMonitor:
 
         client = AsyncOpenAI(base_url=API_BASE_URL, api_key=API_KEY)
         system_prompt = (
-            "You are a server network security expert. You will be provided a snippet of nginx HTTP logs for a public server accessible from the internet, including bots and crawlers.\n"
-            "Return ONLY IPs that should be blacklisted for blatant vulnerability scanning, exploit attempts, or credential/config probing.\n"
-            "We have zero tolerance for explicit exploit/vulnerability scanning. However, well-known crawlers/spiders (e.g., Googlebot, Bingbot, DotBot, DuckDuckBot, Applebot, AhrefsBot, etc.) and normal visitors are NOT enemies — do NOT blacklist them for normal browsing, /robots.txt, dead/unmatched Host probes, direct hits to public routes, or benign 404s, unless they demonstrate explicit malicious exploit scanning (e.g., scanning for PHP/WordPress/.env/.git vulnerabilities).\n\n"
-            "Output a JSON array ONLY for IPs that should be blacklisted. Completely OMIT benign, crawler, or uncertain IPs — never include an IP just to say it is benign or harmless.\n"
-            "Format:\n"
+            "You are a server network security expert. You will be provided snippet of nginx HTTP log for a public server that accessible by internet, including bots.\n"
+            "Give the list of IPs that should be blacklisted for a very long time for blatant vulnerability scanning/triggering in attempt to hack.\n"
+            "We have zero tolerance for such activities. However, well-known crawlers are not enemies, try no be nice to them, except when they demostrate explicit malicious behaviours (Bots that are scanning for PHP vulns are no way legit).\n\n"
+            "Output the JSON array in format of:\n"
             "[{\n"
             "  \"ip\": string, \n"
             "  \"reason_tldr\": string, \n"
-            "  \"confidence\": number (0.0 to 1.0)\n"
+            "  \"confidence\": 0-1\n"
             "}, ...]\n\n"
-            "If no IPs should be blacklisted, return an empty array [] and NOTHING else outside the JSON."
+            "If no suspicious IPs, return empty array [], and DO NOT write any reasoning. Otherwise JSON parser will fail."
         )
 
-        user_content = log_content
+        messages = [{"role": "system", "content": system_prompt}]
         if previous_records:
-            user_content = (
-                "Previously reviewed and UNBANNED (false positive) IPs — do NOT re-ban unless new explicit exploit scanning appears:\n"
-                + json.dumps(previous_records)
-                + "\n\nNew nginx logs:\n"
-                + log_content
-            )
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_content},
-        ]
+            messages.append({"role": "user", "content": json.dumps(previous_records)})
+        messages.append({"role": "user", "content": log_content})
 
         print('=========================')
         print(messages)
@@ -472,15 +463,6 @@ class LogMonitor:
                     ip = item.get("ip")
                     if not ip or not isinstance(ip, str) or self._is_private_ip(ip):
                         logging.info(f"Skipping invalid or private IP from LLM: {ip}")
-                        continue
-
-                    try:
-                        confidence = float(item["confidence"])
-                    except (TypeError, ValueError):
-                        logging.warning(f"Skipping invalid confidence for IP {ip}: {item.get('confidence')}")
-                        continue
-                    if confidence < 0.5:
-                        logging.info(f"Skipping low-confidence IP from LLM: {ip} | Reason: {item['reason_tldr']} | Confidence: {confidence:.2f}")
                         continue
 
                     # print(ip, self.active_blacklist)

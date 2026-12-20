@@ -1,6 +1,7 @@
 import os
 import glob
 import json
+import ipaddress
 import time
 import sqlite3
 from collections import defaultdict
@@ -433,7 +434,7 @@ Based on your expert review, provide a decision in a strict JSON format. Your en
 - 對於針對性的攻擊，描述任何可觀察到的攻擊模式（例如，來自單一 ASN 的協同掃描，多個 IP 針對同一漏洞的攻擊)
 - 若有事件是裁決為臨時封鎖或誤報，描述行為和修正原因。
 - 參考 `previous_summaries` 以識別新趨勢或持續存在的威脅。
-- 最後以一段簡短的聲明總結基於这些事件的整體安全狀況，並建議任何可新增的 nginx 設定。
+- 最後以一段簡短的聲明總結基於這些事件的整體安全狀況。請勿提供任何 nginx 或伺服器設定建議。
 
 基本的統計數據（總審查次數、封鎖次數等）已經格式化，不是您的責任。請專注於對所提供事件的質化分析。
 """
@@ -496,7 +497,8 @@ You are a helpful cybersecurity analyst assistant AI. A user has replied to one 
 - Your response should be in the same language as the user's query (assume Traditional Chinese if unsure).
 - Keep your answer brief and to the point.
 - Use the provided `incident_data` to answer specific questions about the events that led to the summary.
-- You do not have access to real-time data or the database beyond what's provided. Base your answer only on the text provided.
+- You can call the `grep_server_logs` tool to read recent server access log lines for an IP (and its /24 range). Use it when the question needs request-level detail not in the provided text.
+- Base your answer only on the provided text and tool results.
 """
         incidents_context = ""
         if incidents_json:
@@ -529,16 +531,55 @@ Based on the above, please provide a helpful response to the user.
 """
         logging.info(f"Requesting LLM response for Telegram reply.")
 
+        tools = [{
+            "type": "function",
+            "function": {
+                "name": "grep_server_logs",
+                "description": "Return up to the last 100 server access log lines matching an IP or its /24 range (from the last 10000 lines of each log file).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"ip": {"type": "string", "description": "IPv4 or IPv6 address"}},
+                    "required": ["ip"],
+                },
+            },
+        }]
+        messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_content}]
+
         async def create_stream():
             return await self.client.chat.completions.create(
                 model=LLM_REVIEW_MODEL,
-                messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": user_content}],
+                messages=messages,
+                tools=tools,
                 temperature=0.5,
                 stream=True
             )
 
-        chunks = await llm_request_with_retry(create_stream, "Telegram reply", LLM_BUSY_PATH)
-        return ''.join(chunks) if chunks else "抱歉，我在處理您的請求時遇到錯誤。"
+        for _ in range(5):  # cap tool rounds so a looping model can't run forever
+            tool_calls = []
+            chunks = await llm_request_with_retry(create_stream, "Telegram reply", LLM_BUSY_PATH, tool_calls)
+            if chunks is None:
+                break
+            if not tool_calls:
+                return ''.join(chunks) or "抱歉，我在處理您的請求時遇到錯誤。"
+            messages.append({
+                "role": "assistant",
+                "content": ''.join(chunks) or None,
+                "tool_calls": [{"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": c["arguments"]}} for c in tool_calls],
+            })
+            for c in tool_calls:
+                messages.append({"role": "tool", "tool_call_id": c["id"], "content": await self._run_reply_tool(c["name"], c["arguments"])})
+        return "抱歉，我在處理您的請求時遇到錯誤。"
+
+    async def _run_reply_tool(self, name: str, arguments: str) -> str:
+        """Executes a tool call from the Telegram reply LLM. Validates the IP before it reaches grep."""
+        if name != "grep_server_logs":
+            return f"Error: unknown tool {name}"
+        try:
+            ip = str(ipaddress.ip_address(json.loads(arguments or "{}").get("ip", "").strip()))
+        except (ValueError, AttributeError, TypeError):
+            return "Error: argument 'ip' must be a valid IPv4 or IPv6 address."
+        logging.info(f"Telegram reply LLM grepping logs for {ip}")
+        return await asyncio.to_thread(self._get_full_logs_for_ip, ip)
 
     async def _run_summary_task(self):
         """Orchestrates the creation and sending of the daily summary."""

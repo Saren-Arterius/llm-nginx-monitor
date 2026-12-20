@@ -35,26 +35,39 @@ async def wait_for_llm_available(llm_busy_path: str = LLM_BUSY_PATH, busy_thresh
             return
 
 
-async def llm_stream_with_abort(stream, poller_task, abort_event):
-    """Reads stream with abort support. Returns (chunks, aborted)."""
+async def llm_stream_with_abort(stream, poller_task, abort_event, tool_calls=None):
+    """Reads stream with abort support. Returns (chunks, aborted). If tool_calls (a list) is given, streamed tool calls are accumulated into it."""
     chunks = []
+    calls = {}
     try:
         async for chunk in stream:
             if abort_event.is_set():
                 await stream.close()
                 return chunks, True
-            if chunk.choices[0].delta.content:
-                chunks.append(chunk.choices[0].delta.content)
+            if not chunk.choices:
+                continue
+            delta = chunk.choices[0].delta
+            if delta.content:
+                chunks.append(delta.content)
+            if tool_calls is not None:
+                for tc in delta.tool_calls or []:
+                    c = calls.setdefault(tc.index, {"id": "", "name": "", "arguments": ""})
+                    c["id"] = tc.id or c["id"]
+                    if tc.function:
+                        c["name"] += tc.function.name or ""
+                        c["arguments"] += tc.function.arguments or ""
     finally:
         poller_task.cancel()
         try:
             await poller_task
         except asyncio.CancelledError:
             pass
+    if tool_calls is not None:
+        tool_calls.extend(calls[i] for i in sorted(calls))
     return chunks, False
 
 
-async def llm_request_with_retry(create_fn, log_prefix: str, llm_busy_path: str = LLM_BUSY_PATH):
+async def llm_request_with_retry(create_fn, log_prefix: str, llm_busy_path: str = LLM_BUSY_PATH, tool_calls=None):
     """Wraps LLM request with retry-on-abort logic. Returns chunks or None."""
     while True:
         await wait_for_llm_available(llm_busy_path)
@@ -62,7 +75,7 @@ async def llm_request_with_retry(create_fn, log_prefix: str, llm_busy_path: str 
         poller_task = asyncio.create_task(llm_busy_poller(llm_busy_path, abort_event))
         try:
             stream = await create_fn()
-            chunks, aborted = await llm_stream_with_abort(stream, poller_task, abort_event)
+            chunks, aborted = await llm_stream_with_abort(stream, poller_task, abort_event, tool_calls)
             if aborted:
                 logging.info(f"{log_prefix}: aborted, retrying after LLM becomes free...")
                 continue
