@@ -427,8 +427,8 @@ class LogMonitor:
                 messages=messages,
                 # response_format={"type": "json_object"},
                 temperature=0.1,
-                reasoning_effort="low",
                 extra_body={
+                    "chat_template_kwargs": {"enable_thinking": False},
                     "priority": 10
                 },
                 stream=True
