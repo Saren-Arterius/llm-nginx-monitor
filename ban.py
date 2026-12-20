@@ -392,20 +392,28 @@ class LogMonitor:
             "You are a server network security expert. You will be provided a snippet of nginx HTTP logs for a public server accessible from the internet, including bots and crawlers.\n"
             "Return ONLY IPs that should be blacklisted for blatant vulnerability scanning, exploit attempts, or credential/config probing.\n"
             "We have zero tolerance for explicit exploit/vulnerability scanning. However, well-known crawlers/spiders (e.g., Googlebot, Bingbot, DotBot, DuckDuckBot, Applebot, AhrefsBot, etc.) and normal visitors are NOT enemies — do NOT blacklist them for normal browsing, /robots.txt, dead/unmatched Host probes, direct hits to public routes, or benign 404s, unless they demonstrate explicit malicious exploit scanning (e.g., scanning for PHP/WordPress/.env/.git vulnerabilities).\n\n"
-            "Output a JSON array ONLY for IPs that should be blacklisted (confidence >= 0.5). Completely OMIT benign, crawler, or low-confidence (< 0.5) IPs — never include an IP just to say it is benign or harmless.\n"
+            "Output a JSON array ONLY for IPs that should be blacklisted. Completely OMIT benign, crawler, or uncertain IPs — never include an IP just to say it is benign or harmless.\n"
             "Format:\n"
             "[{\n"
             "  \"ip\": string, \n"
             "  \"reason_tldr\": string, \n"
-            "  \"confidence\": number (0.5 to 1.0)\n"
+            "  \"confidence\": number (0.0 to 1.0)\n"
             "}, ...]\n\n"
-            "If no IPs should be blacklisted, return empty array [], and DO NOT write any reasoning. Otherwise JSON parser will fail."
+            "If no IPs should be blacklisted, return an empty array [] and NOTHING else outside the JSON."
         )
 
-        messages = [{"role": "system", "content": system_prompt}]
+        user_content = log_content
         if previous_records:
-            messages.append({"role": "user", "content": json.dumps(previous_records)})
-        messages.append({"role": "user", "content": log_content})
+            user_content = (
+                "Previously reviewed and UNBANNED (false positive) IPs — do NOT re-ban unless new explicit exploit scanning appears:\n"
+                + json.dumps(previous_records)
+                + "\n\nNew nginx logs:\n"
+                + log_content
+            )
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ]
 
         print('=========================')
         print(messages)
@@ -419,8 +427,8 @@ class LogMonitor:
                 messages=messages,
                 # response_format={"type": "json_object"},
                 temperature=0.1,
+                reasoning_effort="low",
                 extra_body={
-                    "chat_template_kwargs": {"enable_thinking": False},
                     "priority": 10
                 },
                 stream=True
