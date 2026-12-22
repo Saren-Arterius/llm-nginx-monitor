@@ -25,6 +25,7 @@ import fnmatch
 # These are now primarily managed by start.py and passed to LogMonitor
 LOG_DIR_GLOB = os.getenv("LOG_DIR_GLOB", "/var/log/nginx/saren/wtako.net/*.log")
 CONFIG_FILE = os.getenv("CONFIG_FILE", "log_monitor_config.json")
+POSITIONS_FILE = os.getenv("POSITIONS_FILE", "log_monitor_positions.json")
 NGINX_DENY_LIST = os.getenv("NGINX_DENY_LIST", "/etc/nginx/conf.d/blacklist.conf")
 UNBAN_FILE = os.getenv("UNBAN_FILE", "/tmp/nginx-unban-ips.txt")
 
@@ -66,11 +67,12 @@ class LogMonitor:
     ]
     FLOOD_THRESHOLD_BYTES = 100 * 1024  # 10 KB
 
-    def __init__(self, log_dir_glob, config_file, nginx_deny_list, unban_file, db_conn=None):
+    def __init__(self, log_dir_glob, config_file, nginx_deny_list, unban_file, db_conn=None, positions_file=POSITIONS_FILE):
         """Initializes the log monitor, sets up configuration, database, and watches."""
         # --- Configuration ---
         self.LOG_DIR_GLOB = log_dir_glob
         self.CONFIG_FILE = config_file
+        self.POSITIONS_FILE = positions_file
         self.NGINX_DENY_LIST = nginx_deny_list
         self.UNBAN_FILE = unban_file
         self.LOG_DIR = os.path.dirname(self.LOG_DIR_GLOB)
@@ -80,6 +82,7 @@ class LogMonitor:
         # Initialize instance state
         self.current_public_ip = None
         self.config = {}
+        self.positions = {}  # log file -> {"cursor", "inode"}: how far it was read
         self.inotify = None
         self.log_queue = deque()
         self.pending_cursor_updates = {}
@@ -128,12 +131,25 @@ class LogMonitor:
             return True
         return False
 
+    @staticmethod
+    def _save_json(path: str, data: dict):
+        """Replaces the file in one step, so a kill never leaves half of it."""
+        tmp = f"{path}.tmp"
+        with open(tmp, 'w') as f:
+            json.dump(data, f, indent=4)
+        os.replace(tmp, path)
+
     def _initialize_config(self):
-        """Creates or loads the monitor configuration file."""
+        """Creates or loads the monitor configuration and the log positions."""
+        if os.path.exists(self.POSITIONS_FILE):
+            with open(self.POSITIONS_FILE, 'r') as f:
+                self.positions = json.load(f)
+
         if os.path.exists(self.CONFIG_FILE):
             logging.info(f"Loading existing configuration from {self.CONFIG_FILE}")
             with open(self.CONFIG_FILE, 'r') as f:
                 self.config = json.load(f)
+            self._move_positions_out_of_config()
             return
 
         logging.info(f"Creating new configuration file at {self.CONFIG_FILE}")
@@ -152,15 +168,27 @@ class LogMonitor:
                 file_size = os.path.getsize(log_file)
                 self.config["files"][log_file] = {
                     "server_name": server_name,
-                    "cursor": file_size,
                     "system_prompt_context": f"This server '{server_name}' hosts a public service. Please add specific context here."
                 }
+                self.positions[log_file] = {"cursor": file_size}
                 logging.info(f"Initializing {log_file} with cursor at {file_size} bytes.")
             except OSError as e:
                 logging.error(f"Could not access {log_file}: {e}")
 
-        with open(self.CONFIG_FILE, 'w') as f:
-            json.dump(self.config, f, indent=4)
+        self._save_json(self.POSITIONS_FILE, self.positions)
+        self._save_json(self.CONFIG_FILE, self.config)
+
+    def _move_positions_out_of_config(self):
+        """Older versions kept each log's position in the config itself."""
+        old = {
+            path: {k: conf.pop(k) for k in ("cursor", "inode") if k in conf}
+            for path, conf in self.config["files"].items()
+            if "cursor" in conf
+        }
+        if old:
+            self.positions = {**old, **self.positions}
+            self._save_json(self.POSITIONS_FILE, self.positions)  # first: a kill in between loses nothing
+            self._save_json(self.CONFIG_FILE, self.config)
 
     def _get_db_conn(self):
         """Returns the shared connection."""
@@ -223,15 +251,20 @@ class LogMonitor:
 
         logging.info(f"Discovered new log file: {filepath}")
         server_name = os.path.basename(filepath).replace('.log', '')
+        entry = {
+            "server_name": server_name,
+            "system_prompt_context": f"This server '{server_name}' hosts a public service. Please add specific context here."
+        }
         try:
-            self.config["files"][filepath] = {
-                "server_name": server_name,
-                "cursor": 0,
-                "system_prompt_context": f"This server '{server_name}' hosts a public service. Please add specific context here."
-            }
-            with open(self.CONFIG_FILE, 'w') as f:
-                json.dump(self.config, f, indent=4)
+            # from disk, not from memory: the user may have edited it since
+            with open(self.CONFIG_FILE, 'r') as f:
+                config = json.load(f)
+            if filepath not in config["files"]:
+                config["files"][filepath] = entry
+                self._save_json(self.CONFIG_FILE, config)
+            self.config = config
         except Exception as e:
+            self.config["files"][filepath] = entry  # still watched, the file on disk stays as it is
             logging.error(f"Failed to add {filepath} to config: {e}")
 
     def _read_new_log_lines(self, filepath: str, last_cursor: int) -> tuple[list[str], int]:
@@ -711,17 +744,18 @@ class LogMonitor:
     def _poll_log_files(self) -> bool:
         """Reads new lines from logs and adds them to the queue."""
         had_new_logs = False
-        for filepath, file_conf in list(self.config.get("files", {}).items()):
-            if self._process_log_file(filepath, file_conf):
+        for filepath in list(self.config.get("files", {})):
+            if self._process_log_file(filepath):
                 had_new_logs = True
         return had_new_logs
 
-    def _process_log_file(self, filepath: str, file_conf: dict) -> bool:
+    def _process_log_file(self, filepath: str) -> bool:
         """Helper to process a single log file."""
         if ".error" in os.path.basename(filepath):
             return False
 
-        current_cursor, known_inode = self.pending_cursor_updates.get(filepath, (file_conf["cursor"], file_conf.get("inode")))
+        saved = self.positions.get(filepath, {})
+        current_cursor, known_inode = self.pending_cursor_updates.get(filepath, (saved.get("cursor", 0), saved.get("inode")))
         try:
             inode = os.stat(filepath).st_ino
         except OSError:
@@ -862,14 +896,11 @@ class LogMonitor:
                     await self.batch_queue.put(batch)
                     self.last_llm_check_time = time.time()
                     
-                    # Update cursors and config periodically
+                    # Update the saved positions periodically
                     if self.pending_cursor_updates:
                         for path, (new_pos, inode) in self.pending_cursor_updates.items():
-                            if path in self.config["files"]:
-                                self.config["files"][path]["cursor"] = new_pos
-                                self.config["files"][path]["inode"] = inode
-                        with open(self.CONFIG_FILE, 'w') as f:
-                            json.dump(self.config, f, indent=4)
+                            self.positions[path] = {"cursor": new_pos, "inode": inode}
+                        self._save_json(self.POSITIONS_FILE, self.positions)
                         self.pending_cursor_updates.clear()
 
                 if time.time() - self.last_hourly_export_time >= 3600:

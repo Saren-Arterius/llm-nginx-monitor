@@ -1,4 +1,6 @@
 log_monitor_config.json
+log_monitor_positions.json
+*.json.tmp
 *.bak
 blacklist.db
 .env

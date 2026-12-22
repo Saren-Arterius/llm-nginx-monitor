@@ -62,7 +62,8 @@ All components share a single SQLite database connection and a unified Telegram 
 - **`review.py`**: The ban reviewer, sentencing agent, and report generator.
 - **`nginx-snippets/`**: Example Nginx configuration snippets demonstrating how to use the `$is_denied` variable.
 - **`blacklist.db`**: SQLite database storing state about banned IPs.
-- **`log_monitor_config.json`**: Configuration for log files. Auto-generated on first run.
+- **`log_monitor_config.json`**: Configuration for log files. Auto-generated on first run, yours to edit.
+- **`log_monitor_positions.json`**: How far each log was read. Written by the monitor only.
 
 ---
 
@@ -157,12 +158,13 @@ On the first run, `ban.py` will create `log_monitor_config.json`. You should **e
     "files": {
         "/var/log/nginx/saren/wtako.net/myservice.log": {
             "server_name": "myservice",
-            "cursor": 12345,
             "system_prompt_context": "This server 'myservice' hosts a public API for a mobile app. It does not use PHP or WordPress."
         }
     }
 }
 ```
+
+Restart the system after editing. While it runs it only writes this file to add an entry for a new log file, and keeps your edits when it does.
 
 ## Running the System
 
